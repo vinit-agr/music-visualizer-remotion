@@ -1,7 +1,7 @@
-import React, { useMemo, useRef } from "react";
+import React, { useMemo, useRef, useEffect } from "react";
 import { ThreeCanvas } from "@remotion/three";
 import { useWindowedAudioData, visualizeAudio } from "@remotion/media-utils";
-import { useCurrentFrame, useVideoConfig, spring } from "remotion";
+import { useCurrentFrame, useVideoConfig } from "remotion";
 import * as THREE from "three";
 
 interface SpacetimeGridProps {
@@ -14,7 +14,77 @@ interface SpacetimeGridProps {
   rotationSpeed?: number;
 }
 
-// The actual 3D scene
+// Optimized vertex shader - GPU handles all displacement
+const vertexShader = `
+  uniform float uTime;
+  uniform float uBass;
+  uniform float uMids;
+  uniform float uWaveIntensity;
+  uniform float uGridSize;
+  
+  varying float vElevation;
+  varying vec3 vPosition;
+  
+  void main() {
+    vec3 pos = position;
+    
+    // Distance from center (normalized)
+    float dist = length(pos.xz) / (uGridSize * 0.5);
+    
+    // Ripple wave from center synced to bass
+    float ripple = sin(dist * 6.0 - uTime * 4.0) * uBass * uWaveIntensity;
+    
+    // Secondary wave pattern synced to mids
+    float wave2 = sin(pos.x * 0.3 + uTime * 2.0) * cos(pos.z * 0.3 + uTime * 1.5) * uMids * uWaveIntensity * 0.5;
+    
+    // Falloff from center
+    float falloff = 1.0 - dist * 0.5;
+    falloff = max(falloff, 0.0);
+    
+    // Apply displacement
+    pos.y = (ripple + wave2) * falloff;
+    
+    vElevation = pos.y;
+    vPosition = pos;
+    
+    gl_Position = projectionMatrix * modelViewMatrix * vec4(pos, 1.0);
+  }
+`;
+
+// Optimized fragment shader
+const fragmentShader = `
+  uniform vec3 uColor;
+  uniform float uBass;
+  uniform float uHighs;
+  
+  varying float vElevation;
+  varying vec3 vPosition;
+  
+  void main() {
+    // Base brightness from elevation
+    float brightness = 0.4 + abs(vElevation) * 1.5;
+    
+    // Add glow based on bass
+    brightness += uBass * 0.3;
+    
+    vec3 color = uColor * brightness;
+    
+    // White highlights on peaks
+    float peak = smoothstep(0.2, 0.6, abs(vElevation));
+    color = mix(color, vec3(1.0), peak * uHighs * 0.4);
+    
+    gl_FragColor = vec4(color, 0.9);
+  }
+`;
+
+// Pre-create geometry once (shared across renders)
+const createGridGeometry = (size: number, divisions: number) => {
+  const geo = new THREE.PlaneGeometry(size, size, divisions, divisions);
+  geo.rotateX(-Math.PI / 2);
+  return geo;
+};
+
+// The optimized 3D scene
 const SpacetimeScene: React.FC<{
   frequencyData: number[];
   frame: number;
@@ -36,167 +106,100 @@ const SpacetimeScene: React.FC<{
   waveIntensity,
   rotationSpeed,
 }) => {
-  const meshRef = useRef<THREE.Mesh>(null);
-
-  // Camera rotation over time
-  const cameraAngle = (frame / durationInFrames) * Math.PI * 2 * rotationSpeed;
-  const cameraRadius = 12;
-  const cameraHeight = 8;
-
-  // Get bass (low frequencies) for main grid displacement
-  const bass = frequencyData.slice(0, 8).reduce((a, b) => a + b, 0) / 8;
-  // Get mids for secondary ripples
-  const mids = frequencyData.slice(8, 32).reduce((a, b) => a + b, 0) / 24;
-  // Get highs for sparkle effect
-  const highs = frequencyData.slice(32, 64).reduce((a, b) => a + b, 0) / 32;
-
-  // Smooth the values with spring
-  const smoothBass = spring({
-    fps,
-    frame,
-    config: { damping: 15, stiffness: 100 },
-    from: 0,
-    to: bass,
-  });
-
-  // Create the grid geometry with displaced vertices
+  const materialRef = useRef<THREE.ShaderMaterial>(null);
+  const cameraRef = useRef<THREE.PerspectiveCamera>(null);
+  
+  // Create geometry once
   const geometry = useMemo(() => {
-    const geo = new THREE.PlaneGeometry(gridSize, gridSize, gridDivisions, gridDivisions);
-    geo.rotateX(-Math.PI / 2); // Make it horizontal
-    return geo;
+    return createGridGeometry(gridSize, gridDivisions);
   }, [gridSize, gridDivisions]);
 
-  // Update vertex positions based on audio
-  useMemo(() => {
-    if (!geometry) return;
-
-    const positions = geometry.attributes.position;
-    const time = frame / fps;
-
-    for (let i = 0; i < positions.count; i++) {
-      const x = positions.getX(i);
-      const z = positions.getZ(i);
-
-      // Distance from center
-      const distFromCenter = Math.sqrt(x * x + z * z);
-      const maxDist = gridSize / 2;
-      const normalizedDist = distFromCenter / maxDist;
-
-      // Create ripple waves emanating from center
-      const ripplePhase = distFromCenter * 0.5 - time * 4;
-      const ripple = Math.sin(ripplePhase) * smoothBass * waveIntensity;
-
-      // Add secondary wave pattern
-      const wave2 = Math.sin(x * 0.3 + time * 2) * Math.cos(z * 0.3 + time * 1.5) * mids * waveIntensity * 0.5;
-
-      // Combine effects - stronger in center, fading at edges
-      const falloff = 1 - normalizedDist * 0.5;
-      const y = (ripple + wave2) * falloff;
-
-      positions.setY(i, y);
-    }
-
-    positions.needsUpdate = true;
-    geometry.computeVertexNormals();
-  }, [geometry, frame, fps, smoothBass, mids, waveIntensity, gridSize]);
-
-  // Custom shader material for the grid with glow effect
+  // Create shader material once
   const shaderMaterial = useMemo(() => {
     return new THREE.ShaderMaterial({
       uniforms: {
         uColor: { value: new THREE.Color(gridColor) },
         uTime: { value: 0 },
         uBass: { value: 0 },
+        uMids: { value: 0 },
         uHighs: { value: 0 },
+        uWaveIntensity: { value: waveIntensity },
+        uGridSize: { value: gridSize },
       },
-      vertexShader: `
-        varying vec3 vPosition;
-        varying float vElevation;
-        
-        void main() {
-          vPosition = position;
-          vElevation = position.y;
-          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-        }
-      `,
-      fragmentShader: `
-        uniform vec3 uColor;
-        uniform float uBass;
-        uniform float uHighs;
-        varying vec3 vPosition;
-        varying float vElevation;
-        
-        void main() {
-          // Base color with elevation-based brightness
-          float brightness = 0.3 + abs(vElevation) * 2.0;
-          
-          // Add glow based on bass
-          brightness += uBass * 0.5;
-          
-          // Color shift based on elevation
-          vec3 color = uColor * brightness;
-          
-          // Add white highlights on peaks
-          float peak = smoothstep(0.3, 0.8, abs(vElevation));
-          color = mix(color, vec3(1.0), peak * uHighs * 0.5);
-          
-          gl_FragColor = vec4(color, 1.0);
-        }
-      `,
+      vertexShader,
+      fragmentShader,
       wireframe: true,
       transparent: true,
+      side: THREE.DoubleSide,
     });
-  }, [gridColor]);
+  }, [gridColor, waveIntensity, gridSize]);
 
-  // Update shader uniforms
-  useMemo(() => {
-    if (shaderMaterial) {
-      shaderMaterial.uniforms.uTime.value = frame / fps;
-      shaderMaterial.uniforms.uBass.value = smoothBass;
-      shaderMaterial.uniforms.uHighs.value = highs;
+  // Extract audio bands (memoized to avoid recalc)
+  const audioBands = useMemo(() => {
+    const bass = frequencyData.slice(0, 8).reduce((a, b) => a + b, 0) / 8;
+    const mids = frequencyData.slice(8, 32).reduce((a, b) => a + b, 0) / 24;
+    const highs = frequencyData.slice(32, 64).reduce((a, b) => a + b, 0) / 32;
+    return { bass, mids, highs };
+  }, [frequencyData]);
+
+  // Simple smoothing without spring (faster)
+  const smoothBass = audioBands.bass * 0.8;
+  const smoothMids = audioBands.mids * 0.7;
+  const smoothHighs = audioBands.highs * 0.6;
+
+  // Update uniforms only (very fast)
+  useEffect(() => {
+    if (materialRef.current) {
+      materialRef.current.uniforms.uTime.value = frame / fps;
+      materialRef.current.uniforms.uBass.value = smoothBass;
+      materialRef.current.uniforms.uMids.value = smoothMids;
+      materialRef.current.uniforms.uHighs.value = smoothHighs;
     }
-  }, [shaderMaterial, frame, fps, smoothBass, highs]);
+  }, [frame, fps, smoothBass, smoothMids, smoothHighs]);
+
+  // Camera position (simple calculation)
+  const cameraAngle = (frame / durationInFrames) * Math.PI * 2 * rotationSpeed;
+  const cameraRadius = 12;
+  const cameraHeight = 8 + smoothBass * 2;
+  
+  const cameraX = Math.sin(cameraAngle) * cameraRadius;
+  const cameraZ = Math.cos(cameraAngle) * cameraRadius;
+
+  // Update camera
+  useEffect(() => {
+    if (cameraRef.current) {
+      cameraRef.current.position.set(cameraX, cameraHeight, cameraZ);
+      cameraRef.current.lookAt(0, 0, 0);
+    }
+  }, [cameraX, cameraHeight, cameraZ]);
 
   return (
     <>
-      {/* Camera */}
       <perspectiveCamera
-        position={[
-          Math.sin(cameraAngle) * cameraRadius,
-          cameraHeight + smoothBass * 2,
-          Math.cos(cameraAngle) * cameraRadius,
-        ]}
+        ref={cameraRef}
+        position={[cameraX, cameraHeight, cameraZ]}
         fov={60}
         near={0.1}
         far={100}
-        rotation={[
-          -Math.atan2(cameraHeight + smoothBass * 2, cameraRadius),
-          cameraAngle,
-          0,
-        ]}
       />
 
-      {/* Ambient light */}
-      <ambientLight intensity={0.3} />
-
-      {/* Point light that pulses with bass */}
+      <ambientLight intensity={0.4} />
+      
       <pointLight
-        position={[0, 5 + smoothBass * 3, 0]}
-        intensity={1 + smoothBass * 2}
+        position={[0, 5 + smoothBass * 2, 0]}
+        intensity={1.5 + smoothBass}
         color={gridColor}
+        distance={30}
       />
 
-      {/* The spacetime grid */}
-      <mesh ref={meshRef} geometry={geometry} material={shaderMaterial} />
+      <mesh geometry={geometry}>
+        <primitive object={shaderMaterial} ref={materialRef} attach="material" />
+      </mesh>
 
-      {/* Center orb that pulses with music */}
-      <mesh position={[0, smoothBass * 2 + 0.5, 0]}>
-        <sphereGeometry args={[0.3 + smoothBass * 0.5, 32, 32]} />
-        <meshStandardMaterial
-          color={gridColor}
-          emissive={gridColor}
-          emissiveIntensity={0.5 + smoothBass}
-        />
+      {/* Center orb - simplified */}
+      <mesh position={[0, smoothBass * 1.5 + 0.5, 0]}>
+        <sphereGeometry args={[0.3 + smoothBass * 0.3, 16, 16]} />
+        <meshBasicMaterial color={gridColor} />
       </mesh>
     </>
   );
@@ -207,7 +210,7 @@ export const SpacetimeGrid: React.FC<SpacetimeGridProps> = ({
   gridColor = "#00ffff",
   backgroundColor = "#000011",
   gridSize = 20,
-  gridDivisions = 50,
+  gridDivisions = 40, // Reduced from 50 for better perf
   waveIntensity = 3,
   rotationSpeed = 0.5,
 }) => {
@@ -221,7 +224,7 @@ export const SpacetimeGrid: React.FC<SpacetimeGridProps> = ({
     windowInSeconds: 30,
   });
 
-  // Get frequency data
+  // Memoize frequency data extraction
   const frequencyData = useMemo(() => {
     if (!audioData) {
       return new Array(64).fill(0);
@@ -231,8 +234,8 @@ export const SpacetimeGrid: React.FC<SpacetimeGridProps> = ({
       audioData,
       fps,
       frame,
-      optimizeFor: "accuracy",
-      numberOfSamples: 128,
+      optimizeFor: "speed", // Changed from "accuracy" for better perf
+      numberOfSamples: 64,   // Reduced from 128
       dataOffsetInSeconds,
     });
   }, [audioData, fps, frame, dataOffsetInSeconds]);
