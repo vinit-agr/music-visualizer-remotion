@@ -64,7 +64,7 @@ export const RemotionRoot: React.FC = () => {
         height={1080}
         schema={spacetimeCompositionSchema}
         defaultProps={{
-          audioFileUrl: staticFile("demo-track.mp3"),
+          audioFileUrl: staticFile("Halcyon_128k.mp3"),
           audioOffsetInSeconds: 0,
           gridColor: "#00ffff",
           backgroundColor: "#000011",
@@ -73,8 +73,8 @@ export const RemotionRoot: React.FC = () => {
           waveIntensity: 3,
           rotationSpeed: 0.5,
           showSongInfo: true,
-          songName: "Spacetime",
-          artistName: "Music Visualizer",
+          songName: "Halcyon",
+          artistName: "Spacetime Visualizer",
         }}
         calculateMetadata={async ({ props }) => {
           const input = new Input({
