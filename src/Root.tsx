@@ -1,7 +1,9 @@
 import "./index.css";
 import { Composition, staticFile } from "remotion";
 import { Visualizer } from "./Visualizer/Main";
+import { SpacetimeVisualizer } from "./Visualizer/SpacetimeMain";
 import { visualizerCompositionSchema } from "./helpers/schema";
+import { spacetimeCompositionSchema } from "./helpers/spacetime-schema";
 import { ALL_FORMATS, Input, UrlSource } from "mediabunny";
 
 const FPS = 30;
@@ -35,6 +37,45 @@ export const RemotionRoot: React.FC = () => {
           },
         }}
         // Determine the length of the video based on the duration of the audio file
+        calculateMetadata={async ({ props }) => {
+          const input = new Input({
+            source: new UrlSource(props.audioFileUrl, {
+              getRetryDelay: () => null,
+            }),
+            formats: ALL_FORMATS,
+          });
+
+          const durationInSeconds = await input.computeDuration();
+
+          return {
+            durationInFrames: Math.floor(
+              (durationInSeconds - props.audioOffsetInSeconds) * FPS,
+            ),
+            fps: FPS,
+          };
+        }}
+      />
+      
+      {/* Spacetime Grid Visualizer - 3+1D warping grid */}
+      <Composition
+        id="Spacetime"
+        component={SpacetimeVisualizer}
+        width={1080}
+        height={1080}
+        schema={spacetimeCompositionSchema}
+        defaultProps={{
+          audioFileUrl: staticFile("demo-track.mp3"),
+          audioOffsetInSeconds: 0,
+          gridColor: "#00ffff",
+          backgroundColor: "#000011",
+          gridSize: 20,
+          gridDivisions: 50,
+          waveIntensity: 3,
+          rotationSpeed: 0.5,
+          showSongInfo: true,
+          songName: "Spacetime",
+          artistName: "Music Visualizer",
+        }}
         calculateMetadata={async ({ props }) => {
           const input = new Input({
             source: new UrlSource(props.audioFileUrl, {
